@@ -133,4 +133,30 @@ describe('Hierarchy references', () => {
         const result = { className: caller, tokens: [declaration, nextDeclaration, call] } as DecompileResult;
         expect(getNextJumpToken(result)).toBe(declaration);
     });
+
+    it('anchors a reference made from an inner class', () => {
+        // Vineflower keeps the inner class name on tokens that belong to it, while the class
+        // that is decompiled is the outer class. Comparing outer names is what makes this work.
+        const inner = toClassName('net/minecraft/Caller$Nested');
+        const declaration: Token = { type: 'method', className: inner, name: 'parentOnly', descriptor: '()V', declaration: true, start: 0, length: 1 };
+        const call: Token = { type: 'method', className: parent, name: 'run', descriptor: '()V', declaration: false, start: 10, length: 1 };
+
+        goToReference(parentKey, `m:${inner}:parentOnly:()V` as ReferenceString, [parentKey]);
+        const result = { className: toClassName('net/minecraft/Caller'), tokens: [declaration, call] } as DecompileResult;
+
+        expect(getNextJumpToken(result)).toBe(call);
+    });
+
+    it('locates a reference whose caller is a lambda method', () => {
+        // A lambda has no declaration in the decompiled source, so the search cannot be
+        // anchored to the caller. It falls back to the referenced token itself.
+        const lambda = 'net/minecraft/Caller:lambda$parentOnly$0:()V';
+        const declaration: Token = { type: 'method', className: caller, name: 'parentOnly', descriptor: '()V', declaration: true, start: 0, length: 1 };
+        const call: Token = { type: 'method', className: parent, name: 'run', descriptor: '()V', declaration: false, start: 10, length: 1 };
+
+        goToReference(parentKey, `m:${lambda}` as ReferenceString, [parentKey]);
+        const result = { className: caller, tokens: [declaration, call] } as DecompileResult;
+
+        expect(getNextJumpToken(result)).toBe(call);
+    });
 });

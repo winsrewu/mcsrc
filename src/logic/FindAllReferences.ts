@@ -5,7 +5,7 @@ import { referencesQuery } from "./State";
 import type { Token } from "./Tokens";
 import type { DecompileResult } from "../workers/decompile/types";
 import type { ReferenceKey, ReferenceString } from "../workers/jar-index/types";
-import { toClassFilePath, toClassName, type ClassName } from "../utils/Names";
+import { outerClassName, toClassFilePath, toClassName, type ClassName } from "../utils/Names";
 import { hierarchyNavigation } from './Inheritance';
 import { includeMethodHierarchy } from './Settings';
 
@@ -112,7 +112,7 @@ function getQueryType(query: ReferenceKey): "class" | "method" | "field" {
     return "class";
 }
 
-interface ReferenceNavigation {
+export interface ReferenceNavigation {
     // The class to navigate to
     className: ClassName;
     // The reference being navigated to
@@ -120,12 +120,14 @@ interface ReferenceNavigation {
     queries: ReferenceKey[];
     // The location of where the reference is found
     reference: ReferenceString;
+    // The offset of a specific token to jump to, when one was selected directly
+    position?: number;
 }
 
 export const nextReferenceNavigation = new BehaviorSubject<ReferenceNavigation | undefined>(undefined);
 
 export function goToReference(query: ReferenceKey, reference: ReferenceString, queries: ReferenceKey[] = [query]) {
-    const className = toClassName(reference.slice(2).split(":")[0].split('$')[0]);
+    const className = referenceClassName(reference);
     openCodeTab(toClassFilePath(className));
 
     if (reference.startsWith("c:")) {
@@ -134,6 +136,28 @@ export function goToReference(query: ReferenceKey, reference: ReferenceString, q
     }
 
     nextReferenceNavigation.next({ className, query, queries, reference });
+}
+
+/**
+ * Jumps to one specific call of the query, rather than to the first one the class makes.
+ *
+ * The class to open is given rather than taken from the reference, because the reference names
+ * the member that made the call, which is not the class being listed. Falls back to the usual
+ * lookup when the position does not match a token, which happens if the source was decompiled
+ * differently.
+ */
+export function goToReferenceAt(className: ClassName, query: ReferenceKey, reference: ReferenceString, position: number, queries: ReferenceKey[] = [query]) {
+    openCodeTab(toClassFilePath(className));
+
+    if (reference.startsWith("c:")) {
+        return;
+    }
+
+    nextReferenceNavigation.next({ className, query, queries, reference, position });
+}
+
+function referenceClassName(reference: ReferenceString): ClassName {
+    return toClassName(reference.slice(2).split(":")[0].split('$')[0]);
 }
 
 export function getNextJumpToken(decompileResult: DecompileResult): Token | undefined {
@@ -145,9 +169,21 @@ export function getNextJumpToken(decompileResult: DecompileResult): Token | unde
 
     const { className, query, queries, reference } = referenceNavigation;
 
-    if (decompileResult.className != className) {
+    // An inner class shares its outer class's decompiled source, so compare outer names.
+    // Vineflower keeps the inner class name on tokens that belong to it, which would never
+    // equal the outer class being decompiled.
+    if (outerClassName(decompileResult.className) != outerClassName(className)) {
         console.log("Decompile result class does not match reference navigation class", decompileResult.className, className);
         return undefined;
+    }
+
+    // A directly selected call is jumped to by its position, which is exact.
+    if (referenceNavigation.position !== undefined) {
+        const selected = decompileResult.tokens.find(token => token.start === referenceNavigation.position);
+        if (selected) {
+            nextReferenceNavigation.next(undefined);
+            return selected;
+        }
     }
 
     nextReferenceNavigation.next(undefined);
@@ -177,7 +213,7 @@ export function getNextJumpToken(decompileResult: DecompileResult): Token | unde
                 continue;
             }
 
-            if (token.className == classname && token.name == name && token.descriptor == descriptor) {
+            if (outerClassName(token.className) == outerClassName(classname) && token.name == name && token.descriptor == descriptor) {
                 if (token.type == "field") {
                     // For fields, just return the reference as there is only one declaration
                     return token;
@@ -197,13 +233,21 @@ export function getNextJumpToken(decompileResult: DecompileResult): Token | unde
     }
 
     if (referenceTokenIndex === null) {
-        // Synthetic methods and static initializers may not have declarations in
-        // decompiled source. Vineflower instead places their contents directly in
-        // a lambda or initializer, so locate the referenced token in the class.
-        const token = findReferenceToken(decompileResult.tokens, queries);
+        // Synthetic methods and static initializers may not have declarations in decompiled
+        // source: Vineflower inlines a lambda's body into the method that creates it, so a
+        // reference whose caller is a lambda cannot be anchored to a declaration.
+        //
+        // Falling back to the first token matching the query gives up the exact position, but
+        // it is the best that can be done without the caller's identity. The last resort looks
+        // for the query anywhere in the class, which is what a lambda reference needs, since
+        // both the lambda body and the method it belongs to live in this class.
+        const token = findReferenceToken(decompileResult.tokens, queries)
+            ?? findQueryToken(decompileResult.tokens, queries);
+
         if (!token) {
             console.log("Could not find token for", query);
         }
+
         return token;
     }
 
@@ -217,6 +261,43 @@ export function getNextJumpToken(decompileResult: DecompileResult): Token | unde
     // Just return the declaration that supposedly contains the reference
     console.log("Could not find token for", query);
     return decompileResult.tokens[referenceTokenIndex];
+}
+
+/**
+ * The first token that matches one of the queries as the *target*.
+ *
+ * A query names the referenced member, so this matches the member's owner and signature
+ * rather than the caller's. It is only used when no declaration anchors the search, which
+ * happens for references made from a lambda or another synthetic method.
+ */
+function findQueryToken(tokens: Token[], queries: ReferenceKey[]): Token | undefined {
+    return tokens.find(token => {
+        if (token.declaration) {
+            return false;
+        }
+
+        return queries.some(query => {
+            const [owner, name, descriptor] = query.split(":");
+            const queryType = getQueryType(query);
+
+            if (queryType !== "method") {
+                return token.type === "field"
+                    && outerClassName(token.className) === outerClassName(toClassName(owner))
+                    && token.name === name
+                    && token.descriptor === descriptor;
+            }
+
+            if (name === "<init>") {
+                return token.type === "class"
+                    && outerClassName(token.className) === outerClassName(toClassName(owner));
+            }
+
+            return token.type === "method"
+                && outerClassName(token.className) === outerClassName(toClassName(owner))
+                && token.name === name
+                && token.descriptor === descriptor;
+        });
+    });
 }
 
 function findReferenceToken(tokens: Token[], queries: ReferenceKey[]): Token | undefined {
@@ -236,13 +317,13 @@ function findReferenceToken(tokens: Token[], queries: ReferenceKey[]): Token | u
             }
 
             return token.type == "method"
-                && token.className == className
+                && outerClassName(token.className) == outerClassName(className)
                 && token.name == name
                 && token.descriptor == descriptor;
         }
 
         return token.type == "field"
-            && token.className == className
+            && outerClassName(token.className) == outerClassName(className)
             && token.name == name
             && token.descriptor == descriptor;
     }));

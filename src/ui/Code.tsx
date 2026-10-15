@@ -10,7 +10,8 @@ import { CodeTab, getOpenTab } from '../logic/tabs';
 import { message, Spin } from 'antd';
 import { LoadingOutlined } from '@ant-design/icons';
 import { getTokenLocation } from '../logic/Tokens';
-import { getNextJumpToken, nextReferenceNavigation } from '../logic/FindAllReferences';
+import { getNextJumpToken, nextReferenceNavigation, type ReferenceNavigation } from '../logic/FindAllReferences';
+import type { DecompileResult } from '../workers/decompile/types';
 import { setupJavaBytecodeLanguage } from '../utils/JavaBytecode';
 import { applyJavadocCodeExtensions } from '../javadoc/JavadocCodeExtensions';
 import { ENABLE_JAVADOC_EDITOR } from '../javadoc/JavadocConfig';
@@ -57,8 +58,35 @@ const Code = () => {
     const decorationsCollectionRef = useRef<editor.IEditorDecorationsCollection | null>(null);
     const lineHighlightRef = useRef<editor.IEditorDecorationsCollection | null>(null);
     const decompileResultRef = useRef(decompileResult);
+    // The result the editor's model was last built from.
+    // Set when a reference jump has just been applied. Restoring the tab's saved scroll
+    // position afterwards would undo that jump, so the restore stands down until the next
+    // result is displayed.
+    const jumpedRef = useRef(false);
     const classListRef = useRef(classList);
     const selectedLineRef = useRef(selectedLine);
+
+    /**
+     * Applies a pending "Find All References" jump to the editor.
+     *
+     * Returns silently when the editor is showing a different result, so the jump is retried on
+     * the render that follows rather than landing on the wrong model.
+     */
+    function applyReferenceJump(navigation: ReferenceNavigation): boolean {
+        if (!editorRef.current || !decompileResultRef.current) return false;
+        if (nextReferenceNavigation.value !== navigation) return false;
+        if (editorRef.current.getModel()?.getValue() !== decompileResultRef.current.source) return false;
+
+        const nextJumpToken = getNextJumpToken(decompileResultRef.current);
+        const nextJumpLocation = nextJumpToken && getTokenLocation(decompileResultRef.current, nextJumpToken);
+
+        if (!nextJumpLocation) return false;
+
+        const { line, column, length } = nextJumpLocation;
+        editorRef.current.revealLinesInCenterIfOutsideViewport(line, line);
+        editorRef.current.setSelection(new Range(line, column, line, column + length));
+        return true;
+    }
 
     const [messageApi, contextHolder] = message.useMessage();
 
@@ -209,32 +237,6 @@ const Code = () => {
         }
     }, [decompileResult, selectedLine]);
 
-    // Scroll to a "Find All References" token
-    useEffect(() => {
-        if (editorRef.current && decompileResult) {
-            if (decompileResult.language !== "java") return;
-
-            const editor = editorRef.current;
-
-            lineHighlightRef.current?.clear();
-
-            const executeScroll = () => {
-                const nextJumpToken = getNextJumpToken(decompileResult);
-                const nextJumpLocation = nextJumpToken && getTokenLocation(decompileResult, nextJumpToken);
-
-                if (nextJumpLocation) {
-                    const { line, column, length } = nextJumpLocation;
-                    editor.revealLinesInCenterIfOutsideViewport(line, line);
-                    editor.setSelection(new Range(line, column, line, column + length));
-                }
-            };
-
-            requestAnimationFrame(() => {
-                executeScroll();
-            });
-        }
-    }, [decompileResult, nextReference]);
-
     // Subscribe to tab changes and store model & viewstate of previously opened tab
     useEffect(() => {
         // Cache if diffview is opened and restore if it is closed;
@@ -270,11 +272,33 @@ const Code = () => {
         const tab = getOpenTab();
         if (!tab || !(tab instanceof CodeTab)) return;
 
+        // A reference jump is pending now, before any callback runs. This effect and the jump
+        // must agree on the same render, so the value is read here rather than in a callback.
+        const navigation = nextReference;
+
+        // A new result means a new model, so the previous jump no longer applies to it.
+        if (navigation) {
+            jumpedRef.current = false;
+        }
+
         // This fixes the following problem:
         // new tab opens -> setModel is set from old decompileResult.source
         // -> view is invalidated -> viewstate is lost
         // so this is quite important to keep!
         if (!tab.key.includes(decompileResult.className)) return;
+
+        // The decompiler can emit again with unchanged source, which re-runs this effect.
+        // Rebuilding the model from identical text would discard the editor's scroll position
+        // and undo a jump that has just been applied, so an unchanged model is left alone.
+        // This must come after the tab check: two tabs can hold identical source, and matching
+        // the text alone would leave the wrong class on screen.
+        if (editorRef.current?.getModel()?.getValue() === decompileResult.source) {
+            if (navigation) {
+                const frame = requestAnimationFrame(() => applyReferenceJump(navigation));
+                return () => cancelAnimationFrame(frame);
+            }
+            return;
+        }
 
         tab.editorRef = editorRef.current;
 
@@ -286,9 +310,11 @@ const Code = () => {
         ));
 
         // Only restore view state if there's no line to jump to
-        // Otherwise the line highlighting effect will handle scrolling
+        // Otherwise the jump effect will handle scrolling. A pending "Find All References"
+        // jump counts as a line to jump to: restoring the view would scroll back to wherever
+        // this tab was last left, undoing the jump that was just applied.
         if (editorRef.current) {
-            if (!selectedLine) {
+            if (!selectedLine && !navigation && !jumpedRef.current) {
                 tab.applyViewToEditor(editorRef.current);
             } else {
                 // Just set the model without restoring view state
@@ -298,8 +324,20 @@ const Code = () => {
             }
         }
         applyTokenDecorations(tab.model!);
+
+        // Apply the jump from inside this effect. Both this effect and the jump replace the
+        // editor model, and running them as separate effects left them racing: the restored
+        // view state could be applied after the jump and scroll back to the top.
+        if (navigation) {
+            const frame = requestAnimationFrame(() => {
+                if (applyReferenceJump(navigation)) {
+                    jumpedRef.current = true;
+                }
+            });
+            return () => cancelAnimationFrame(frame);
+        }
         // oxlint-disable-next-line eslint-plugin-react-hooks/exhaustive-deps
-    }, [decompileResult, resetViewTrigger, selectedLine, monaco]);
+    }, [decompileResult, resetViewTrigger, selectedLine, nextReference, monaco]);
 
     // Process pending token jumps after model is loaded
     useEffect(() => {
